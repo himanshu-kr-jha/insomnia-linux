@@ -1,0 +1,686 @@
+#!/usr/bin/env python3
+"""Insomnia for Linux: keep the machine awake for a set time, from the top bar or a script.
+
+Run with no arguments to start the top bar app. Control a running app with:
+    insomnia start 2h | extend 30m | end | status
+"""
+
+from __future__ import annotations
+
+import logging
+import logging.handlers
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+
+from insomnia_core import (  # noqa: E402
+    Config,
+    Session,
+    battery_verdict,
+    format_countdown,
+    format_human,
+    parse_duration,
+    state_dir,
+)
+
+import gi  # noqa: E402
+
+gi.require_version("Gio", "2.0")
+from gi.repository import Gio, GLib  # noqa: E402
+
+APP_NAME = "Insomnia"
+BUS_NAME = "io.github.insomnia_linux"
+OBJECT_PATH = "/io/github/insomnia_linux"
+INTERFACE = "io.github.insomnia_linux.Control"
+ICON_DIR = HERE / "icons"
+ICON_ACTIVE = "insomnia-open-symbolic"
+ICON_IDLE = "insomnia-closed-symbolic"
+AUTOSTART_FILE = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "autostart" / "insomnia-linux.desktop"
+
+INTROSPECTION = f"""
+<node>
+  <interface name="{INTERFACE}">
+    <method name="Start"><arg type="u" name="seconds" direction="in"/><arg type="b" direction="out"/><arg type="s" direction="out"/></method>
+    <method name="Extend"><arg type="u" name="seconds" direction="in"/><arg type="b" direction="out"/><arg type="s" direction="out"/></method>
+    <method name="End"><arg type="b" direction="out"/><arg type="s" direction="out"/></method>
+    <method name="Status"><arg type="b" direction="out"/><arg type="s" direction="out"/></method>
+  </interface>
+</node>
+"""
+
+log = logging.getLogger("insomnia")
+
+
+def setup_logging() -> None:
+    directory = state_dir()
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    handler = logging.handlers.RotatingFileHandler(directory / "insomnia.log", maxBytes=512_000, backupCount=2)
+    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+    log.addHandler(handler)
+    log.setLevel(logging.INFO)
+
+
+# ---------------------------------------------------------------------------
+# System hooks. Every hold below belongs to this process: logind and GNOME drop
+# them when the process exits, even after a crash, so nothing is left behind.
+# ---------------------------------------------------------------------------
+
+
+class SystemHolds:
+    """Owns the sleep, lid, idle and power profile holds for one session."""
+
+    GNOME_INHIBIT_SUSPEND = 4
+    GNOME_INHIBIT_IDLE = 8
+
+    def __init__(self) -> None:
+        self.system = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+        self.session = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        self._logind_fd: int | None = None
+        self._desktop_cookie: tuple[str, int] | None = None
+        self._profile_cookie: tuple[str, str, int] | None = None
+
+    # -- logind: lid switch and idle -------------------------------------------------
+    def _take_logind(self) -> None:
+        reply, fds = self.system.call_with_unix_fd_list_sync(
+            "org.freedesktop.login1",
+            "/org/freedesktop/login1",
+            "org.freedesktop.login1.Manager",
+            "Inhibit",
+            GLib.Variant("(ssss)", ("handle-lid-switch:idle", APP_NAME, "Timed awake session", "block")),
+            GLib.VariantType("(h)"),
+            Gio.DBusCallFlags.NONE,
+            -1,
+            None,
+            None,
+        )
+        self._logind_fd = fds.get(reply.unpack()[0])
+
+    def _drop_logind(self) -> None:
+        if self._logind_fd is not None:
+            os.close(self._logind_fd)
+            self._logind_fd = None
+
+    # -- desktop: automatic suspend and, optionally, screen blanking -----------------
+    def _take_desktop(self, keep_screen_on: bool) -> tuple[str, int] | None:
+        flags = self.GNOME_INHIBIT_SUSPEND | (self.GNOME_INHIBIT_IDLE if keep_screen_on else 0)
+        try:
+            reply = self.session.call_sync(
+                "org.gnome.SessionManager",
+                "/org/gnome/SessionManager",
+                "org.gnome.SessionManager",
+                "Inhibit",
+                GLib.Variant("(susu)", (APP_NAME, 0, "Timed awake session", flags)),
+                GLib.VariantType("(u)"),
+                Gio.DBusCallFlags.NONE,
+                -1,
+                None,
+            )
+            return ("gnome", reply.unpack()[0])
+        except GLib.Error:
+            pass
+        if not keep_screen_on:
+            return None
+        # Other desktops (KDE, XFCE, Cinnamon) implement the freedesktop screensaver call.
+        reply = self.session.call_sync(
+            "org.freedesktop.ScreenSaver",
+            "/org/freedesktop/ScreenSaver",
+            "org.freedesktop.ScreenSaver",
+            "Inhibit",
+            GLib.Variant("(ss)", (APP_NAME, "Keep the screen on")),
+            GLib.VariantType("(u)"),
+            Gio.DBusCallFlags.NONE,
+            -1,
+            None,
+        )
+        return ("freedesktop", reply.unpack()[0])
+
+    def _drop_desktop(self, cookie: tuple[str, int] | None) -> None:
+        if cookie is None:
+            return
+        kind, value = cookie
+        try:
+            if kind == "gnome":
+                self.session.call_sync(
+                    "org.gnome.SessionManager", "/org/gnome/SessionManager", "org.gnome.SessionManager",
+                    "Uninhibit", GLib.Variant("(u)", (value,)), None, Gio.DBusCallFlags.NONE, -1, None,
+                )
+            else:
+                self.session.call_sync(
+                    "org.freedesktop.ScreenSaver", "/org/freedesktop/ScreenSaver", "org.freedesktop.ScreenSaver",
+                    "UnInhibit", GLib.Variant("(u)", (value,)), None, Gio.DBusCallFlags.NONE, -1, None,
+                )
+        except GLib.Error as err:
+            log.warning("could not release desktop hold: %s", err.message)
+
+    def set_keep_screen_on(self, keep: bool) -> None:
+        """Swap the desktop hold for one with the new flags; take the new one first so there is no gap."""
+        if self._logind_fd is None:
+            return
+        new = self._take_desktop(keep)
+        self._drop_desktop(self._desktop_cookie)
+        self._desktop_cookie = new
+
+    # -- whole session ---------------------------------------------------------------
+    def acquire(self, keep_screen_on: bool) -> None:
+        self._take_logind()
+        try:
+            self._desktop_cookie = self._take_desktop(keep_screen_on)
+        except GLib.Error:
+            self._drop_logind()
+            raise
+        log.info("holds taken (keep_screen_on=%s, desktop=%s)", keep_screen_on, self._desktop_cookie)
+
+    def release(self) -> None:
+        self.set_power_saver(False)
+        self._drop_desktop(self._desktop_cookie)
+        self._desktop_cookie = None
+        self._drop_logind()
+        log.info("holds released")
+
+    # -- power-profiles-daemon -------------------------------------------------------
+    def set_power_saver(self, wanted: bool) -> None:
+        if wanted and self._profile_cookie is None:
+            for name, path in (
+                ("org.freedesktop.UPower.PowerProfiles", "/org/freedesktop/UPower/PowerProfiles"),
+                ("net.hadess.PowerProfiles", "/net/hadess/PowerProfiles"),
+            ):
+                try:
+                    reply = self.system.call_sync(
+                        name, path, name, "HoldProfile",
+                        GLib.Variant("(sss)", ("power-saver", "Battery is low during an awake session", BUS_NAME)),
+                        GLib.VariantType("(u)"), Gio.DBusCallFlags.NONE, -1, None,
+                    )
+                    self._profile_cookie = (name, path, reply.unpack()[0])
+                    log.info("power saver held via %s", name)
+                    return
+                except GLib.Error:
+                    continue
+            log.warning("power-profiles-daemon is not available; power saver rule skipped")
+        elif not wanted and self._profile_cookie is not None:
+            name, path, cookie = self._profile_cookie
+            self._profile_cookie = None
+            try:
+                self.system.call_sync(
+                    name, path, name, "ReleaseProfile", GLib.Variant("(u)", (cookie,)),
+                    None, Gio.DBusCallFlags.NONE, -1, None,
+                )
+                log.info("power saver released")
+            except GLib.Error as err:
+                log.warning("could not release power saver: %s", err.message)
+
+    @property
+    def power_saver_engaged(self) -> bool:
+        return self._profile_cookie is not None
+
+    # -- readings --------------------------------------------------------------------
+    def _get(self, bus, name, path, iface, prop):
+        reply = bus.call_sync(
+            name, path, "org.freedesktop.DBus.Properties", "Get", GLib.Variant("(ss)", (iface, prop)),
+            GLib.VariantType("(v)"), Gio.DBusCallFlags.NONE, 2000, None,
+        )
+        return reply.unpack()[0]
+
+    def battery(self) -> tuple[float | None, bool]:
+        """(percent or None when there is no battery, on_battery)."""
+        try:
+            on_battery = bool(self._get(self.system, "org.freedesktop.UPower", "/org/freedesktop/UPower",
+                                        "org.freedesktop.UPower", "OnBattery"))
+            dev = "/org/freedesktop/UPower/devices/DisplayDevice"
+            present = bool(self._get(self.system, "org.freedesktop.UPower", dev, "org.freedesktop.UPower.Device", "IsPresent"))
+            if not present:
+                return None, on_battery
+            percent = float(self._get(self.system, "org.freedesktop.UPower", dev, "org.freedesktop.UPower.Device", "Percentage"))
+            return percent, on_battery
+        except GLib.Error:
+            return None, False
+
+    def lid_closed(self) -> bool:
+        try:
+            return bool(self._get(self.system, "org.freedesktop.login1", "/org/freedesktop/login1",
+                                  "org.freedesktop.login1.Manager", "LidClosed"))
+        except GLib.Error:
+            return False
+
+    def suspend(self) -> None:
+        try:
+            self.system.call_sync(
+                "org.freedesktop.login1", "/org/freedesktop/login1", "org.freedesktop.login1.Manager",
+                "Suspend", GLib.Variant("(b)", (False,)), None, Gio.DBusCallFlags.NONE, -1, None,
+            )
+        except GLib.Error as err:
+            log.error("suspend failed: %s", err.message)
+
+
+def notify(title: str, body: str) -> None:
+    if shutil.which("notify-send"):
+        subprocess.Popen(
+            ["notify-send", "--app-name", APP_NAME, "--icon", str(ICON_DIR / f"{ICON_ACTIVE}.svg"), title, body],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+
+
+def clock_text(epoch: float) -> str:
+    end = time.localtime(epoch)
+    if time.strftime("%Y%m%d", end) == time.strftime("%Y%m%d"):
+        return time.strftime("%H:%M", end)
+    return time.strftime("%a %H:%M", end)
+
+
+# ---------------------------------------------------------------------------
+# The controller: session state shared by the top bar and the D-Bus interface.
+# ---------------------------------------------------------------------------
+
+
+class Controller:
+    BATTERY_POLL_SECONDS = 30
+
+    def __init__(self, config: Config, holds: SystemHolds, on_change) -> None:
+        self.config = config
+        self.holds = holds
+        self.session = Session()
+        self.on_change = on_change
+        self._last_battery_check = 0.0
+
+    # Each action returns (ok, message) so the menu and the CLI report the same thing.
+    def start(self, seconds: int) -> tuple[bool, str]:
+        if self.session.active:
+            return False, "A session is already running. Use extend to add time."
+        if self.config.battery_rules:
+            percent, on_battery = self.holds.battery()
+            verdict = battery_verdict(percent, on_battery, self.config.power_saver_below, self.config.end_below, False)
+            if verdict.end_session:
+                return False, f"Battery is at {percent:.0f}%, below the {self.config.end_below}% floor. Plug in first."
+        try:
+            self.holds.acquire(self.config.keep_screen_on)
+        except GLib.Error as err:
+            log.error("could not take holds: %s", err.message)
+            return False, f"Could not keep the system awake: {err.message}"
+        self.session.start(seconds)
+        self._last_battery_check = 0.0
+        log.info("session started for %ss", seconds)
+        self.check_battery()
+        self.on_change()
+        return True, f"Awake for {format_human(seconds)}, until {clock_text(self.session.wall_end_time())}."
+
+    def extend(self, seconds: int) -> tuple[bool, str]:
+        if not self.session.active:
+            return False, "No session is running. Use start."
+        try:
+            self.session.extend(seconds)
+        except ValueError as err:
+            return False, str(err).capitalize() + "."
+        log.info("session extended by %ss", seconds)
+        self.on_change()
+        return True, f"Added {format_human(seconds)}. Awake until {clock_text(self.session.wall_end_time())}."
+
+    def end(self, reason: str = "user") -> tuple[bool, str]:
+        if not self.session.active:
+            return False, "No session is running."
+        self.session.end()
+        self.holds.release()
+        log.info("session ended (%s)", reason)
+        self.on_change()
+        if reason != "user":
+            messages = {
+                "timer": "The awake session is over. Normal sleep settings apply again.",
+                "battery": f"Battery dropped below {self.config.end_below}%, so the session ended.",
+                "quit": "Insomnia quit and ended the session.",
+            }
+            notify("Session ended", messages.get(reason, "The session ended."))
+            if reason in ("timer", "battery") and self.config.suspend_if_lid_closed_at_end and self.holds.lid_closed():
+                log.info("lid is closed at session end, suspending")
+                GLib.timeout_add_seconds(3, lambda: (self.holds.suspend(), False)[1])
+        return True, "Session ended. Normal sleep settings apply again."
+
+    def status(self) -> tuple[bool, str]:
+        if not self.session.active:
+            return False, "No session is running."
+        extras = []
+        if self.config.keep_screen_on:
+            extras.append("screen kept on")
+        if self.holds.power_saver_engaged:
+            extras.append("power saver on")
+        suffix = f" ({', '.join(extras)})" if extras else ""
+        left = format_human(self.session.remaining())
+        return True, f"Awake: {left} left, until {clock_text(self.session.wall_end_time())}{suffix}."
+
+    def set_keep_screen_on(self, keep: bool) -> None:
+        self.config.keep_screen_on = keep
+        self.config.save()
+        if self.session.active:
+            try:
+                self.holds.set_keep_screen_on(keep)
+            except GLib.Error as err:
+                log.error("could not change screen hold: %s", err.message)
+        self.on_change()
+
+    def check_battery(self) -> None:
+        if not self.session.active:
+            return
+        if not self.config.battery_rules:
+            self.holds.set_power_saver(False)
+            return
+        percent, on_battery = self.holds.battery()
+        verdict = battery_verdict(percent, on_battery, self.config.power_saver_below, self.config.end_below,
+                                  self.holds.power_saver_engaged)
+        if verdict.end_session:
+            self.end("battery")
+            return
+        if verdict.want_power_saver != self.holds.power_saver_engaged:
+            self.holds.set_power_saver(verdict.want_power_saver)
+            self.on_change()
+
+    def tick(self) -> bool:
+        if self.session.active:
+            if self.session.expired():
+                self.end("timer")
+            else:
+                now = time.monotonic()
+                if now - self._last_battery_check >= self.BATTERY_POLL_SECONDS:
+                    self._last_battery_check = now
+                    self.check_battery()
+        return True
+
+
+# ---------------------------------------------------------------------------
+# Control interface on the session bus, used by the CLI.
+# ---------------------------------------------------------------------------
+
+
+def export_control(bus: Gio.DBusConnection, controller: Controller) -> bool:
+    node = Gio.DBusNodeInfo.new_for_xml(INTROSPECTION)
+
+    def on_call(_conn, _sender, _path, _iface, method, params, invocation):
+        args = params.unpack()
+        if method == "Start":
+            result = controller.start(int(args[0]))
+        elif method == "Extend":
+            result = controller.extend(int(args[0]))
+        elif method == "End":
+            result = controller.end("user")
+        else:
+            result = (True, controller.status()[1])  # idle is a normal answer, not a failure
+        invocation.return_value(GLib.Variant("(bs)", result))
+
+    bus.register_object(OBJECT_PATH, node.interfaces[0], on_call, None, None)
+    reply = bus.call_sync(
+        "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "RequestName",
+        GLib.Variant("(su)", (BUS_NAME, 4)), GLib.VariantType("(u)"), Gio.DBusCallFlags.NONE, -1, None,
+    )
+    return reply.unpack()[0] == 1  # 1 means we are the primary owner
+
+
+# ---------------------------------------------------------------------------
+# Top bar UI.
+# ---------------------------------------------------------------------------
+
+START_CHOICES = [(30 * 60, "30 minutes"), (3600, "1 hour"), (2 * 3600, "2 hours"), (4 * 3600, "4 hours"), (8 * 3600, "8 hours")]
+EXTEND_CHOICES = [(15 * 60, "15 minutes"), (30 * 60, "30 minutes"), (3600, "1 hour"), (4 * 3600, "4 hours")]
+
+
+def run_app() -> int:
+    gi.require_version("Gtk", "3.0")
+    gi.require_version("AyatanaAppIndicator3", "0.1")
+    from gi.repository import AyatanaAppIndicator3 as AppIndicator
+    from gi.repository import Gtk
+
+    setup_logging()
+    config = Config.load()
+    holds = SystemHolds()
+    ui: dict = {}
+
+    def refresh() -> None:
+        if not ui:
+            return
+        active = controller.session.active
+        indicator = ui["indicator"]
+        indicator.set_icon_full(ICON_ACTIVE if active else ICON_IDLE, "Awake" if active else "Idle")
+        if active and config.show_countdown:
+            indicator.set_label(format_countdown(controller.session.remaining()), "0:00:00")
+        else:
+            indicator.set_label("", "")
+        ok, message = controller.status()
+        ui["status"].set_label(message if ok else "Sleep works as usual")
+        ui["quick"].set_label(f"Start ({format_human(config.default_minutes * 60)})")
+        for item in ui["start_items"]:
+            item.set_visible(not active)
+        for item in ui["extend_items"]:
+            item.set_visible(active)
+
+    controller = Controller(config, holds, refresh)
+
+    if not export_control(holds.session, controller):
+        print("Insomnia is already running.", file=sys.stderr)
+        return 1
+
+    indicator = AppIndicator.Indicator.new(
+        "insomnia-linux", ICON_IDLE, AppIndicator.IndicatorCategory.APPLICATION_STATUS
+    )
+    indicator.set_icon_theme_path(str(ICON_DIR))
+    indicator.set_title(APP_NAME)
+    indicator.set_status(AppIndicator.IndicatorStatus.ACTIVE)
+
+    menu = Gtk.Menu()
+
+    def add(item):
+        menu.append(item)
+        return item
+
+    def label_item(text, sensitive=True):
+        item = Gtk.MenuItem(label=text)
+        item.set_sensitive(sensitive)
+        return add(item)
+
+    def report(result):
+        ok, message = result
+        if not ok:
+            notify(APP_NAME, message)
+
+    ui["status"] = label_item("", sensitive=False)
+    add(Gtk.SeparatorMenuItem())
+
+    def ask_duration(title: str) -> int | None:
+        dialog = Gtk.Dialog(title=title, modal=True)
+        dialog.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "OK", Gtk.ResponseType.OK)
+        dialog.set_default_response(Gtk.ResponseType.OK)
+        grid = Gtk.Grid(column_spacing=12, row_spacing=8, margin=16)
+        spins = []
+        default = config.default_minutes
+        for col, (name, upper, value) in enumerate(
+            [("Days", 30, default // 1440), ("Hours", 23, default % 1440 // 60), ("Minutes", 59, default % 60)]
+        ):
+            grid.attach(Gtk.Label(label=name, xalign=0), col, 0, 1, 1)
+            spin = Gtk.SpinButton.new_with_range(0, upper, 1)
+            spin.set_value(value)
+            spin.set_activates_default(True)
+            grid.attach(spin, col, 1, 1, 1)
+            spins.append(spin)
+        dialog.get_content_area().add(grid)
+        dialog.show_all()
+        response = dialog.run()
+        days, hours, minutes = (int(s.get_value()) for s in spins)
+        dialog.destroy()
+        if response != Gtk.ResponseType.OK:
+            return None
+        seconds = days * 86400 + hours * 3600 + minutes * 60
+        return seconds or None
+
+    def on_start(seconds):
+        report(controller.start(seconds))
+
+    def on_extend(seconds):
+        report(controller.extend(seconds))
+
+    def on_custom_start(_item):
+        seconds = ask_duration("Stay awake for")
+        if seconds:
+            config.default_minutes = seconds // 60
+            config.save()
+            on_start(seconds)
+
+    def on_custom_extend(_item):
+        seconds = ask_duration("Add time")
+        if seconds:
+            on_extend(seconds)
+
+    ui["start_items"] = []
+    ui["extend_items"] = []
+    default_seconds = config.default_minutes * 60
+    quick = Gtk.MenuItem(label=f"Start ({format_human(default_seconds)})")
+    quick.connect("activate", lambda _i: on_start(config.default_minutes * 60))
+    ui["start_items"].append(add(quick))
+    ui["quick"] = quick
+    for seconds, text in START_CHOICES:
+        item = label_item(f"Stay awake {text}")
+        item.connect("activate", lambda _i, s=seconds: on_start(s))
+        ui["start_items"].append(item)
+    custom = label_item("Stay awake for...")
+    custom.connect("activate", on_custom_start)
+    ui["start_items"].append(custom)
+
+    for seconds, text in EXTEND_CHOICES:
+        item = label_item(f"Add {text}")
+        item.connect("activate", lambda _i, s=seconds: on_extend(s))
+        ui["extend_items"].append(item)
+    custom_extend = label_item("Add time...")
+    custom_extend.connect("activate", on_custom_extend)
+    ui["extend_items"].append(custom_extend)
+    end_item = label_item("End session")
+    end_item.connect("activate", lambda _i: report(controller.end("user")))
+    ui["extend_items"].append(end_item)
+
+    add(Gtk.SeparatorMenuItem())
+
+    def toggle(text, active, handler):
+        item = Gtk.CheckMenuItem(label=text)
+        item.set_active(active)
+        item.connect("toggled", lambda i: handler(i.get_active()))
+        return add(item)
+
+    toggle("Keep the screen on and unlocked", config.keep_screen_on, controller.set_keep_screen_on)
+
+    def set_countdown(value):
+        config.show_countdown = value
+        config.save()
+        refresh()
+
+    toggle("Show the countdown in the top bar", config.show_countdown, set_countdown)
+
+    def set_battery_rules(value):
+        config.battery_rules = value
+        config.save()
+        controller.check_battery()
+
+    toggle(
+        f"Battery rules (power saver below {config.power_saver_below}%, end below {config.end_below}%)",
+        config.battery_rules, set_battery_rules,
+    )
+
+    def set_autostart(value):
+        if value:
+            AUTOSTART_FILE.parent.mkdir(parents=True, exist_ok=True)
+            AUTOSTART_FILE.write_text(
+                "[Desktop Entry]\nType=Application\nName=Insomnia\n"
+                "Comment=Keep the computer awake for a set time\n"
+                f"Exec={Path(__file__).resolve()}\nIcon={ICON_DIR / (ICON_ACTIVE + '.svg')}\n"
+                "X-GNOME-Autostart-enabled=true\nNoDisplay=false\n"
+            )
+        elif AUTOSTART_FILE.exists():
+            AUTOSTART_FILE.unlink()
+
+    toggle("Start at login", AUTOSTART_FILE.exists(), set_autostart)
+
+    add(Gtk.SeparatorMenuItem())
+
+    def quit_app(*_args):
+        if controller.session.active:
+            controller.end("quit")
+        Gtk.main_quit()
+        return False
+
+    label_item("Quit").connect("activate", quit_app)
+
+    menu.show_all()
+    indicator.set_menu(menu)
+    indicator.set_secondary_activate_target(quick)  # middle click starts the default length
+    ui["indicator"] = indicator
+    refresh()
+
+    def every_second():
+        controller.tick()
+        refresh()
+        return True
+
+    GLib.timeout_add_seconds(1, every_second)
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, sig, quit_app)
+    log.info("app started")
+    Gtk.main()
+    log.info("app stopped")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# CLI.
+# ---------------------------------------------------------------------------
+
+USAGE = """usage: insomnia [start DURATION | extend DURATION | end | status]
+
+With no arguments, starts the top bar app.
+DURATION examples: 90 (minutes), 45m, 2h, 1h30m, 1d 4h, 1:30.
+Commands talk to the running app and exit 1 if it is not running or refuses."""
+
+
+def run_cli(argv: list[str]) -> int:
+    command, rest = argv[0], argv[1:]
+    if command in ("-h", "--help", "help"):
+        print(USAGE)
+        return 0
+    if command not in ("start", "extend", "end", "status"):
+        print(USAGE, file=sys.stderr)
+        return 2
+    params = None
+    if command in ("start", "extend"):
+        if not rest:
+            print(f"insomnia {command}: give a duration, like 2h or 45m", file=sys.stderr)
+            return 2
+        try:
+            params = GLib.Variant("(u)", (parse_duration(" ".join(rest)),))
+        except ValueError as err:
+            print(f"insomnia {command}: {err}", file=sys.stderr)
+            return 2
+    elif rest:
+        print(USAGE, file=sys.stderr)
+        return 2
+    bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+    try:
+        reply = bus.call_sync(
+            BUS_NAME, OBJECT_PATH, INTERFACE, command.capitalize(), params,
+            GLib.VariantType("(bs)"), Gio.DBusCallFlags.NO_AUTO_START, 10_000, None,
+        )
+    except GLib.Error as err:
+        if any(k in err.message for k in ("ServiceUnknown", "NameHasNoOwner", "was not provided")):
+            print("Insomnia is not running. Start the app first by running: insomnia", file=sys.stderr)
+        else:
+            print(f"insomnia: {err.message}", file=sys.stderr)
+        return 1
+    ok, message = reply.unpack()
+    print(message)
+    return 0 if ok else 1
+
+
+def main() -> int:
+    if len(sys.argv) > 1:
+        return run_cli(sys.argv[1:])
+    return run_app()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
